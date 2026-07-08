@@ -1,10 +1,15 @@
 import os
 import subprocess
+import tempfile
 from PIL import Image, UnidentifiedImageError
 
 # The "brightness ladder": characters ordered from DARKEST to LIGHTEST.
 # "@" looks heavy/dark on screen, " " (space) looks empty/light.
 RAMP = "@%#*+=-:. "
+
+# Terminal characters are about twice as tall as they are wide, so we
+# sample the vertical axis at half rate to keep squares looking square.
+CHAR_ASPECT = 0.5
 
 
 def brightness_to_char(brightness):
@@ -15,11 +20,12 @@ def brightness_to_char(brightness):
     return RAMP[index]
 
 
-def colorize(char, r, g, b):
-    """Wrap a character in ANSI codes so the terminal prints it in this RGB color.
-    \\033[38;2;R;G;Bm  = 'switch text color to this R,G,B'
-    \\033[0m           = 'reset back to normal' (so the color doesn't leak)."""
-    return f"\033[38;2;{r};{g};{b}m{char}\033[0m"
+def perceived_brightness(r, g, b):
+    """How bright a colour LOOKS to the eye, 0-255.
+    A plain average would score pure green and pure blue the same, but green
+    looks about five times brighter — so we use the standard ITU-R 601
+    weights (the same ones Pillow's grayscale conversion uses)."""
+    return (299 * r + 587 * g + 114 * b) // 1000
 
 
 def load_image(path):
@@ -31,61 +37,96 @@ def load_image(path):
     except UnidentifiedImageError:
         # Pillow gave up. Convert to a temporary PNG using macOS, then open that.
         print(f"'{path}' is an unusual format — converting it automatically...")
-        temp_png = path + ".tmp.png"
-        subprocess.run(
-            ["sips", "-s", "format", "png", path, "--out", temp_png],
-            check=True,          # raise an error if the conversion itself fails
-            capture_output=True,  # hide sips' chatty output from our terminal
-        )
-        img = Image.open(temp_png)
-        img.load()               # fully read the pixels into memory now...
-        os.remove(temp_png)      # ...so we can safely delete the temp file
-        return img
+        # A real temp file (in the system temp folder) can never collide with
+        # the user's own files and works even if the image's folder is read-only.
+        fd, temp_png = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            try:
+                result = subprocess.run(
+                    ["sips", "-s", "format", "png", path, "--out", temp_png],
+                    capture_output=True,
+                    text=True,
+                )
+            except FileNotFoundError:
+                # subprocess raises this when the 'sips' BINARY is missing —
+                # i.e. we're not on macOS. Don't confuse it with a missing image.
+                raise SystemExit(
+                    f"'{path}' needs macOS's 'sips' tool to convert it, and this "
+                    "system doesn't have it. Convert the image to PNG or JPG first."
+                )
+            if result.returncode != 0:
+                # Pass sips' own explanation along instead of hiding it.
+                detail = result.stderr.strip() or "unknown error"
+                raise SystemExit(f"Sorry, '{path}' couldn't be converted: {detail}")
+            img = Image.open(temp_png)
+            img.load()  # read all the pixels now, before the temp file vanishes
+            return img
+        finally:
+            # runs on every path — success or failure — so no temp file leaks
+            if os.path.exists(temp_png):
+                os.remove(temp_png)
 
 
-def image_to_ascii(path, new_width=80):
+def image_to_ascii(path, new_width=100):
     # 1. Open the image file from disk (auto-converting odd formats).
     img = load_image(path)
 
-    # 2. Figure out a new height that keeps the picture from looking stretched.
-    #    Terminal characters are about twice as tall as they are wide,
-    #    so we multiply by 0.5 to squash the height back to normal.
-    width, height = img.size
-    ratio = height / width
-    new_height = int(new_width * ratio * 0.5)
-
-    # 3. Shrink the image but KEEP the color this time ("RGB" mode).
-    img = img.resize((new_width, new_height))
+    # 2. Make sure we have plain RGB pixels BEFORE resizing — Pillow silently
+    #    uses blocky nearest-neighbour resampling on palette-mode images.
     img = img.convert("RGB")
 
-    # 4. Walk every pixel. Each one is now a (red, green, blue) trio.
-    #    We still use brightness to pick the CHARACTER, but we paint it
-    #    in the pixel's real color.
-    pixels = img.getdata()
-    chars = []
-    for (r, g, b) in pixels:
-        brightness = (r + g + b) // 3          # average of R,G,B = how light it is
-        char = brightness_to_char(brightness)  # pick the stamp by brightness
-        chars.append(colorize(char, r, g, b))  # ...but paint it the real color
+    # 3. Figure out a new height that keeps the picture from looking stretched.
+    #    max(1, ...) so an extremely wide panorama can't round down to 0 rows.
+    width, height = img.size
+    ratio = height / width
+    new_height = max(1, int(new_width * ratio * CHAR_ASPECT))
 
-    # 5. Chop that long list of chars into rows of `new_width`.
+    # 4. Shrink the image down to terminal size.
+    img = img.resize((new_width, new_height))
+
+    # 5. Walk the pixels row by row. Brightness picks the CHARACTER, and the
+    #    pixel's real colour paints it — but we only emit a new ANSI colour
+    #    code when the colour actually changes, and spaces stay plain (a
+    #    space is invisible no matter what colour it is).
+    pixels = list(img.getdata())
     lines = []
-    for i in range(0, len(chars), new_width):
-        row = chars[i:i + new_width]
-        lines.append("".join(row))
+    for row_start in range(0, len(pixels), new_width):
+        pieces = []
+        last_color = None
+        for (r, g, b) in pixels[row_start:row_start + new_width]:
+            char = brightness_to_char(perceived_brightness(r, g, b))
+            if char == " ":
+                pieces.append(" ")
+                continue
+            if (r, g, b) != last_color:
+                # \033[38;2;R;G;Bm = "switch text colour to this R,G,B"
+                pieces.append(f"\033[38;2;{r};{g};{b}m")
+                last_color = (r, g, b)
+            pieces.append(char)
+        # one reset per line, so the colour never leaks past the picture
+        pieces.append("\033[0m")
+        lines.append("".join(pieces))
 
     return "\n".join(lines)
 
 
 if __name__ == "__main__":
     # Ask the user which file to use, right here in the terminal.
-    path = input("Which image would you like to use? ")
+    path = input("Which image would you like to use? ").strip()
 
     # Ask how wide (= how much detail). Bigger number = more pixels acknowledged.
-    width_text = input("How wide? More = more detail. Try 80-250 [default 100]: ")
-    # input() always gives us TEXT. If they typed something, turn it into a
-    # whole number with int(); if they just hit Enter, fall back to 100.
-    width = int(width_text) if width_text.strip() else 100
+    width_text = input("How wide? More = more detail. Try 80-250 [default 100]: ").strip()
+    # input() always gives us TEXT. Turn it into a whole number if we can;
+    # anything unusable (words, zero, negatives) falls back to the default.
+    try:
+        width = int(width_text) if width_text else 100
+    except ValueError:
+        print(f"'{width_text}' isn't a number — using the default of 100.")
+        width = 100
+    if width < 1:
+        print(f"{width} columns won't fit a picture — using the default of 100.")
+        width = 100
 
     try:
         art = image_to_ascii(path, width)

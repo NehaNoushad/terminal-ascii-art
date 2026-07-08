@@ -6,7 +6,7 @@ Give it an image and it:
 
 1. **Shrinks** the image to a chosen width (80–250 columns) so it fits the terminal
 2. **Corrects the aspect ratio** by ×0.5 — terminal characters are about twice as tall as they are wide, so without this every circle comes out as an egg
-3. **Measures each pixel's brightness** (the average of its R, G, B values, 0–255)
+3. **Measures each pixel's perceived brightness** (0–255, weighting green > red > blue the way the eye does)
 4. **Maps 256 brightness levels down to 10 ASCII symbols** — `@` for the darkest, space for the lightest:
 
    ```

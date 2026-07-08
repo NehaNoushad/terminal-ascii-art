@@ -1,11 +1,5 @@
 # local test images stay out of the public repo
-*.avif
-*.jpg
-*.jpeg
-*.png
-*.webp
-*.heic
-*.tmp.png
+test-images/
 
 .DS_Store
 __pycache__/
